@@ -13,24 +13,35 @@ let dialogs, outcomes, evaluations, animations, events, formula;
 let nextId = 0;
 let initialize;
 const registeredSheets = [];
+const hooks = {};
+const user = {isGM: true};
+let activeScene, shortcut, manager;
+class Application {
+ constructor() { manager = this; }
+ render() { this.rendered = true; this.renderCount = (this.renderCount ?? 0) + 1; }
+ _onRender() {}
+}
 class Field { constructor(options) { this.options = options; } }
 class ArrayField extends Field { constructor(element, options) { super(options); this.element = element; } }
 const ctx = vm.createContext({
  foundry: {
   documents: {Actor},
   data: {fields: {ArrayField, NumberField: Field, StringField: Field, SchemaField: Field}},
-  utils: {randomID: () => String(++nextId)},
+  utils: {randomID: () => `mock${++nextId}`},
   abstract: {TypeDataModel: class {}},
   applications: {apps: {DocumentSheetConfig: {registerSheet(document, system, sheet, options) {
    registeredSheets.push({sheet, options});
   }}}, api: {
+   ApplicationV2: Application,
    HandlebarsApplicationMixin: x => x,
    DialogV2: {wait: data => dialogs.shift()(data)}
   }, sheets: {ActorSheetV2: Sheet}}
  },
- Hooks: {on() {}, once(name, callback) { if (name === "init") initialize = callback; }},
+ Hooks: {on(name, callback) { hooks[name] = callback; }, once(name, callback) { if (name === "init") initialize = callback; }},
  CONFIG: {Actor: {dataModels: {}}},
- game: {dice3d: {showForRoll() {animations++;}}, settings: {get() {}}},
+ game: {user, scenes: {get active() { return activeScene; }},
+  keybindings: {register(system, name, binding) { shortcut = binding; }},
+  dice3d: {showForRoll() {animations++;}}, settings: {get() {}}},
  Roll: class {
   constructor(expression) { formula = this.formula = expression; }
   evaluate() {
@@ -49,8 +60,11 @@ const ctx = vm.createContext({
  ui: {notifications: {warn() {}, error() {}}},
  console: {error() {}, log() {}}
 });
+const sceneSource = fs.readFileSync(path.join(__dirname, '../scripts/scene-conditions.mjs'), 'utf8');
+vm.runInContext(sceneSource.replace(/^export /gm, ''), ctx);
 const {rollPool, adjustPlotPoints, usePlotPoint, FantasyActor, FantasySheet, CharacterData, NpcData, NpcSheet, renderNpcSheet, makePoolOptions} = vm.runInContext(
- fs.readFileSync(path.join(__dirname, '../scripts/main.mjs'), 'utf8') + '\n({rollPool, adjustPlotPoints, usePlotPoint, FantasyActor, FantasySheet, CharacterData, NpcData, NpcSheet, renderNpcSheet, makePoolOptions})', ctx
+ fs.readFileSync(path.join(__dirname, '../scripts/main.mjs'), 'utf8')
+  .replace(/^import .*from '.\/scene-conditions\.mjs';$/m, 'const ID = SYSTEM_ID;') + '\n({rollPool, adjustPlotPoints, usePlotPoint, FantasyActor, FantasySheet, CharacterData, NpcData, NpcSheet, renderNpcSheet, makePoolOptions})', ctx
 );
 
 function actor(pp) {
@@ -138,6 +152,89 @@ async function roll(values, {pp = 0, hinder = false, roles, third = false, secon
  assert.equal(animations, 1);
  return pc;
 }
+async function testSceneConditions(pc, npc) {
+ const original = {
+  id: 'market', isView: true,
+  stored: {smoke: {name: 'Thick Smoke', rating: 8}},
+  getFlag() {return this.stored;},
+  async update(changes) {
+   for (const [key, value] of Object.entries(changes)) {
+    const [, , , id, field] = key.split('.');
+    if (id.startsWith('-=')) delete this.stored[id.slice(2)];
+    else if (field) this.stored[id][field] = value;
+    else this.stored[id] = value;
+   }
+   hooks.updateScene(this, changes);
+   return this;
+  }
+ };
+ activeScene = original;
+ const controls = {tokens: {tools: {}}};
+ hooks.getSceneControlButtons(controls);
+ controls.tokens.tools.cortexSceneConditions.onChange();
+ assert.equal((await manager._prepareContext()).editable, true);
+ const previousRenderCount = manager.renderCount;
+ await manager.constructor.add.call(manager);
+ const id = Object.keys(original.stored).find(key => key !== 'smoke');
+ assert.equal(original.stored[id].rating, 6);
+ assert.equal(manager.renderCount, previousRenderCount + 1);
+
+ const list = {};
+ manager.element = {querySelector: () => list};
+ manager._onRender();
+ const row = {dataset: {conditionId: id}};
+ await list.onchange({target: {name: 'name', value: '  High Winds ', closest: () => row}});
+ await list.onchange({target: {name: 'rating', value: '12', closest: () => row}});
+ assert.equal(original.stored[id].name, 'High Winds');
+ assert.equal(original.stored[id].rating, 12);
+
+ user.isGM = false;
+ const playerControls = {tokens: {tools: {}}};
+ hooks.getSceneControlButtons(playerControls);
+ assert.deepEqual(playerControls.tokens.tools, {});
+ assert.equal(shortcut.onDown(), true);
+ assert.equal((await manager._prepareContext()).editable, false);
+ await manager.constructor.remove.call(manager, null, {closest: () => row});
+ assert.ok(original.stored[id]);
+ original.isView = false;
+ assert.equal((await manager._prepareContext()).conditions.length, 0);
+ original.isView = true;
+
+ for (const character of [pc, npc]) {
+  const poolSize = makePoolOptions(character).length;
+  const balance = character.system.plotPoints;
+  for (const include of [false, true]) {
+   const indices = include ? [0, 1, poolSize] : [0, 1];
+   outcomes = [3, 4, 5];
+   dialogs = [data => {
+    const group = data.content.match(/<legend>Scene Conditions<\/legend>(.*?)<\/fieldset>/)[1];
+    assert.match(group, /Thick Smoke/);
+    assert.doesNotMatch(group, /cfx-hinder|checked/);
+    return data.buttons[0].callback(null, null, {element: builder(indices)});
+   }, data => confirmation(data)];
+   await rollPool(character);
+   assert.equal(formula.split('+').length, include ? 3 : 2);
+   if (include) assert.match(formula, /\+1d8$/);
+   assert.equal(character.system.plotPoints, balance);
+  }
+ }
+
+ dialogs = [data => {
+  activeScene = {...original, id: 'cave', stored: {}};
+  hooks.canvasReady();
+  return data.buttons[0].callback(null, null, {element: builder([0, 1, makePoolOptions(pc).length])});
+ }];
+ const count = evaluations;
+ await rollPool(pc);
+ assert.equal(evaluations, count);
+ assert.equal((await manager._prepareContext()).conditions.length, 0);
+ activeScene = original;
+ user.isGM = true;
+ assert.equal((await manager._prepareContext()).conditions.length, 2);
+ await manager.constructor.remove.call(manager, null, {closest: () => row});
+ assert.equal(original.stored[id], undefined);
+}
+
 (async () => {
  initialize();
  assert.equal(registeredSheets.find(entry => entry.options.types.includes('character')).sheet, FantasySheet);
@@ -275,5 +372,9 @@ async function roll(values, {pp = 0, hinder = false, roles, third = false, secon
  assert.equal(scroll.scrollTop, 123);
  npcSheet._showType('major');
  assert.equal(scroll.scrollTop, 69);
- console.log('Mocked NPC, mob, PC regression, Plot Point, token routing, and scroll checks passed');
+ const scenePc = actor(2);
+ scenePc.type = 'character';
+ npc.system.npcType = 'major';
+ await testSceneConditions(scenePc, npc);
+ console.log('Mocked Scene Conditions, NPC, mob, PC regression, Plot Point, token routing, and scroll checks passed');
 })().catch(error => {console.error(error); process.exitCode = 1;});
